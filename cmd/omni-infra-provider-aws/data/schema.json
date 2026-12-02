@@ -33,6 +33,19 @@
       "enum": ["amd64", "arm64"],
       "default": "amd64",
       "description": "CPU Architecture"
+    },
+    "iam_instance_profile_arn": {
+      "type": "string",
+      "description": "Full ARN of the IAM instance profile to attach. Takes precedence over iam_instance_profile_name"
+    },
+    "iam_instance_profile_name": {
+      "type": "string",
+      "description": "Name of the IAM instance profile to attach (default: AmazonEKSNodeRole)"
+    },
+    "boot_mode": {
+      "type": "string",
+      "enum": ["ami", "ipxe"],
+      "description": "Boot mode: ami (stock Talos AMI) or ipxe (iPXE AMI chainloading Talos metal from the Image Factory). Defaults to the provider --boot-mode"
     }
   },
   "required": [

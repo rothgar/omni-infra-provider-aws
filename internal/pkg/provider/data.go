@@ -11,9 +11,10 @@ type Data struct {
 	SubnetIDs              []string `yaml:"subnet_ids,omitempty"` // Multiple subnets (for HA across AZs)
 	SecurityGroupIDs       []string `yaml:"security_group_ids,omitempty"`
 	VolumeSize             int64    `yaml:"volume_size,omitempty"`
-	Arch                   string   `yaml:"arch,omitempty"`                       // Default to amd64
-	IamInstanceProfileArn  string   `yaml:"iam_instance_profile_arn,omitempty"`   // ARN form; takes precedence over Name
-	IamInstanceProfileName string   `yaml:"iam_instance_profile_name,omitempty"`  // Name form; defaults to AmazonEKSNodeRole
+	Arch                   string   `yaml:"arch,omitempty"`                      // Default to amd64
+	IamInstanceProfileArn  string   `yaml:"iam_instance_profile_arn,omitempty"`  // ARN form; takes precedence over Name
+	IamInstanceProfileName string   `yaml:"iam_instance_profile_name,omitempty"` // Name form; defaults to AmazonEKSNodeRole
+	BootMode               string   `yaml:"boot_mode,omitempty"`                 // ami or ipxe; defaults to the provider --boot-mode
 }
 
 // DefaultIamInstanceProfileName is AWS's documented naming convention for EKS

@@ -8,7 +8,9 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"strconv"
 	"syscall"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/feature/ec2/imds"
@@ -78,8 +80,34 @@ var rootCmd = &cobra.Command{
 			return fmt.Errorf("AWS region is not set (provide via --aws-region flag or AWS_REGION env var)")
 		}
 
+		// Parsed here rather than as the flag default so that a malformed value fails startup.
+		if !cmd.Flags().Changed("ipxe-root-volume-size") {
+			if cfg.ipxeRootVolumeSize, err = envInt64OrDefault("IPXE_ROOT_VOLUME_SIZE", cfg.ipxeRootVolumeSize); err != nil {
+				return err
+			}
+		}
+
+		if !cmd.Flags().Changed("ipxe-download-token-ttl") {
+			if cfg.ipxeDownloadTokenTTL, err = envDurationOrDefault("IPXE_DOWNLOAD_TOKEN_TTL", cfg.ipxeDownloadTokenTTL); err != nil {
+				return err
+			}
+		}
+
+		providerOpts := provider.Options{
+			BootMode:             cfg.bootMode,
+			IPXEAMIAmd64:         cfg.ipxeAMIAmd64,
+			IPXEAMIArm64:         cfg.ipxeAMIArm64,
+			IPXEIMDSHTTPTokens:   cfg.ipxeIMDSHTTPTokens,
+			IPXERootVolumeSize:   cfg.ipxeRootVolumeSize,
+			IPXEDownloadTokenTTL: cfg.ipxeDownloadTokenTTL,
+		}
+
+		if err = providerOpts.Validate(); err != nil {
+			return err
+		}
+
 		ec2Client := ec2.NewFromConfig(awsCfg)
-		provisioner := provider.NewProvisioner(ec2Client, awsCfg.Region)
+		provisioner := provider.NewProvisioner(ec2Client, awsCfg.Region, providerOpts)
 
 		ip, err := infra.NewProvider(meta.ProviderID, provisioner, infra.ProviderConfig{
 			Name:        cfg.providerName,
@@ -91,7 +119,7 @@ var rootCmd = &cobra.Command{
 			return fmt.Errorf("failed to create infra provider: %w", err)
 		}
 
-		logger.Info("starting infra provider", zap.String("region", awsCfg.Region))
+		logger.Info("starting infra provider", zap.String("region", awsCfg.Region), zap.String("boot-mode", cfg.bootMode))
 
 		clientOptions := []client.Option{
 			client.WithInsecureSkipTLSVerify(cfg.insecureSkipVerify),
@@ -131,14 +159,20 @@ var rootCmd = &cobra.Command{
 }
 
 var cfg struct {
-	omniAPIEndpoint     string
-	serviceAccountKey   string
-	serviceAccountFile  string
-	providerName        string
-	providerDescription string
-	awsRegion           string
-	awsProfile          string
-	insecureSkipVerify  bool
+	omniAPIEndpoint      string
+	serviceAccountKey    string
+	serviceAccountFile   string
+	providerName         string
+	providerDescription  string
+	awsRegion            string
+	awsProfile           string
+	insecureSkipVerify   bool
+	bootMode             string
+	ipxeAMIAmd64         string
+	ipxeAMIArm64         string
+	ipxeIMDSHTTPTokens   string
+	ipxeRootVolumeSize   int64
+	ipxeDownloadTokenTTL time.Duration
 }
 
 func main() {
@@ -169,4 +203,54 @@ func init() {
 	rootCmd.Flags().StringVar(&cfg.awsProfile, "aws-profile", os.Getenv("AWS_PROFILE"),
 		"AWS profile (defaults to AWS_PROFILE env var)")
 	rootCmd.Flags().BoolVar(&cfg.insecureSkipVerify, "insecure-skip-verify", false, "ignores untrusted certs on Omni side")
+	rootCmd.Flags().StringVar(&cfg.bootMode, "boot-mode", envOrDefault("BOOT_MODE", provider.BootModeAMI),
+		"default boot mode, ami or ipxe; machine classes can override with boot_mode (defaults to BOOT_MODE env var)")
+	rootCmd.Flags().StringVar(&cfg.ipxeAMIAmd64, "ipxe-ami-amd64", os.Getenv("IPXE_AMI_AMD64"),
+		"iPXE AMI ID for amd64, required to boot amd64 in iPXE mode (defaults to IPXE_AMI_AMD64 env var)")
+	rootCmd.Flags().StringVar(&cfg.ipxeAMIArm64, "ipxe-ami-arm64", os.Getenv("IPXE_AMI_ARM64"),
+		"iPXE AMI ID for arm64, required to boot arm64 in iPXE mode (defaults to IPXE_AMI_ARM64 env var)")
+	rootCmd.Flags().StringVar(&cfg.ipxeIMDSHTTPTokens, "ipxe-imds-http-tokens", envOrDefault("IPXE_IMDS_HTTP_TOKENS", "optional"),
+		"IMDS HttpTokens for iPXE instances, optional or required (defaults to IPXE_IMDS_HTTP_TOKENS env var)")
+	rootCmd.Flags().Int64Var(&cfg.ipxeRootVolumeSize, "ipxe-root-volume-size", 20,
+		"default root volume size in GiB for iPXE instances (defaults to IPXE_ROOT_VOLUME_SIZE env var)")
+	rootCmd.Flags().DurationVar(&cfg.ipxeDownloadTokenTTL, "ipxe-download-token-ttl", provider.DefaultIPXEDownloadTokenTTL,
+		"lifetime of the iPXE media download token on factories that authenticate downloads (defaults to IPXE_DOWNLOAD_TOKEN_TTL env var)")
+}
+
+func envOrDefault(key, def string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+
+	return def
+}
+
+// envInt64OrDefault returns def if the env var is unset, and an error if it is set but not an integer.
+func envInt64OrDefault(key string, def int64) (int64, error) {
+	v := os.Getenv(key)
+	if v == "" {
+		return def, nil
+	}
+
+	n, err := strconv.ParseInt(v, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("invalid %s %q: must be an integer", key, v)
+	}
+
+	return n, nil
+}
+
+// envDurationOrDefault returns def if the env var is unset, and an error if it is set but not a duration.
+func envDurationOrDefault(key string, def time.Duration) (time.Duration, error) {
+	v := os.Getenv(key)
+	if v == "" {
+		return def, nil
+	}
+
+	d, err := time.ParseDuration(v)
+	if err != nil {
+		return 0, fmt.Errorf("invalid %s %q: must be a duration such as 4h", key, v)
+	}
+
+	return d, nil
 }

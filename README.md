@@ -131,6 +131,11 @@ aws ec2 authorize-security-group-ingress \
 > before the machine ever boots. The policy below already includes it; if
 > you run the provider locally with your own IAM user, add the same
 > `PassNodeRoleToEC2` statement to that user or its role.
+>
+> The provider also needs `ec2:DescribeImages`: it reads the AMI's root
+> device name when `volume_size` is set, and in [iPXE boot
+> mode](#ipxe-boot-mode) it checks the configured iPXE AMI's root device
+> and architecture. The policy below includes it.
 
 Create the infrastructure provider via `omnictl`
 
@@ -604,11 +609,265 @@ This will create a cluster named "aws" with 1 control plane node and 3 worker no
 | `subnet_id` | string | No | Single subnet ID |
 | `subnet_ids` | array | No | Multiple subnet IDs for HA |
 | `security_group_ids` | array | Conditional* | Security group IDs |
-| `volume_size` | integer | No | Root volume size in GB (default: 8) |
+| `volume_size` | integer | No | Root volume size in GB (default: 8 in AMI mode, `--ipxe-root-volume-size` in iPXE mode) |
 | `arch` | string | No | Architecture: `amd64` or `arm64` (default: amd64) |
 | `iam_instance_profile_arn` | string | No | Full ARN of the IAM instance profile to attach. Takes precedence over `iam_instance_profile_name`. |
 | `iam_instance_profile_name` | string | No | Name of the IAM instance profile to attach (default: `AmazonEKSNodeRole` — see [Create the Node IAM Role](#3-create-the-node-iam-role)). |
+| `boot_mode` | string | No | `ami` or `ipxe` (default: the provider's `--boot-mode`). See [iPXE boot mode](#ipxe-boot-mode). |
 
+## iPXE boot mode
+
+> **Partly boot-tested.** Booted on GovCloud (`us-gov-west-1`, amd64
+> BIOS, `t3.medium`) with Omni 1.14.1, Talos 1.14.7 and the Image Factory
+> Enterprise (download token in the URL): nodes booted iPXE, joined Omni
+> through SideroLink with the embedded join config, installed to the root
+> EBS volume, rebooted into the installed Talos, and reconnected. Still to
+> check:
+>
+> * arm64 (UEFI) and `--ipxe-imds-http-tokens=required`;
+> * Talos older than 1.12 (join config as kernel args);
+> * `grpctunnel`, and the retry loop while the factory builds assets.
+
+The default `ami` mode boots the stock Talos AMI for the region and
+passes the Omni join config as user data. The `ipxe` mode instead boots
+a small iPXE AMI, which chainloads Talos from the PXE endpoint of the
+Image Factory that Omni uses. Use it where no Talos AMI is published (for example GovCloud),
+or when machine requests need extensions, kernel args, meta values or
+overlays, which `ami` mode ignores.
+
+iPXE mode requires Omni 1.8 or newer. With a factory that authenticates
+downloads, it requires Omni 1.11 or newer, which resolves the media and
+issues download tokens; Omni 1.12 or newer if Omni authenticates to the
+factory with an API token file. On Omni 1.8 to 1.10 the URL is built from
+Omni's factory settings directly, which only works with a factory without
+authentication; the provider refuses a URL that carries credentials. The
+provider is built against the Omni 1.14.1 client.
+
+### How it works
+
+1. **lookupAMI** takes the iPXE AMI for the arch from `--ipxe-ami-amd64`
+   or `--ipxe-ami-arm64`, and fails if none is set for that arch. It
+   doesn't contact Omni or the factory: that happens in runInstance,
+   right before launch, so each instance gets one fresh download token.
+2. **runInstance** asks Omni for the PXE media (`metal`, the machine
+   class arch). Omni uploads the schematic to the image factory it is
+   configured with and returns the URL of the factory's iPXE script,
+   with a download token in the URL if the factory authenticates
+   downloads. The schematic includes the machine request's extensions,
+   kernel args, meta and overlay plus `console=ttyS0` and the machine
+   request's join config.
+
+   The join config has to be in the schematic, since the user data is the
+   iPXE script. From Talos 1.12 on it is embedded machine configuration;
+   older Talos gets Omni's connection kernel args (`siderolink.api=...`,
+   `talos.events.sink=...`, `talos.logging.kernel=...`) instead. When Omni
+   installs Talos it writes the machine's own join config into the install
+   image (Omni 1.13+), so the installed system reconnects. Because the join
+   config carries the machine request's join token, **every machine gets
+   its own schematic and the join token is stored in whichever image
+   factory Omni uses**. Configure Omni with a self-hosted factory if that
+   isn't acceptable.
+
+   The provider then renders a `#!ipxe` script into user data that
+   chains the media URL. The script makes up to 19 attempts, 15s apart,
+   because the factory may build the assets on demand, and then reboots
+   the instance. The URL is never logged or stored in the Machine
+   resource; the provider logs the schematic ID and token expiry instead.
+   It is in the instance's user data, though, readable through IMDS and
+   `ec2:DescribeInstanceAttribute`. On an authenticated factory the
+   download token in it is an image-read token for Omni's whole factory
+   account (every schematic, including other machines', which carry
+   their join tokens), it can't be revoked, and it lasts the full
+   TTL. Keep the TTL short and use `--ipxe-imds-http-tokens=required`
+   where the AMI supports it.
+   The instance is launched with IMDS enabled (hop limit 1) and a gp3 root
+   volume on the AMI's root device, set to delete on termination.
+3. The iPXE AMI's built-in script runs DHCP, reads the user data from
+   IMDS and runs it. The factory's iPXE script loads the kernel (with the
+   schematic's cmdline) and initramfs. Talos boots with `talos.platform=metal`, reaches
+   maintenance mode, and connects to Omni through SideroLink. Omni then
+   installs Talos onto a disk (overwriting the iPXE root volume) and
+   applies the machine config.
+
+If any of this fails (no AMI configured for the arch, Omni or factory
+errors, wrong image architecture, a media URL that isn't a single iPXE
+argument, or media that needs request headers), the step returns an error and
+Omni retries. The provider never falls back to `ami` mode, because the
+two modes produce different platform metadata and installers.
+
+### Flags
+
+Each flag can also be set with the environment variable in brackets.
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--boot-mode` (`BOOT_MODE`) | `ami` | Default boot mode, `ami` or `ipxe`. Machine classes can override it with `boot_mode`. |
+| `--ipxe-ami-amd64` (`IPXE_AMI_AMD64`) | | iPXE AMI ID for amd64. Required to boot amd64 machines in iPXE mode. |
+| `--ipxe-ami-arm64` (`IPXE_AMI_ARM64`) | | iPXE AMI ID for arm64. Required to boot arm64 machines in iPXE mode. |
+| `--ipxe-imds-http-tokens` (`IPXE_IMDS_HTTP_TOKENS`) | `optional` | IMDS `HttpTokens` for iPXE instances: `optional` or `required`. |
+| `--ipxe-root-volume-size` (`IPXE_ROOT_VOLUME_SIZE`) | `20` | Root volume size in GiB when the machine class has no `volume_size`. Minimum 6, maximum 65536. |
+| `--ipxe-download-token-ttl` (`IPXE_DOWNLOAD_TOKEN_TTL`) | `4h` | Lifetime of the download token in the media URL, on factories that authenticate downloads. Must be positive and within the factory's ephemeral token bounds. |
+
+The provider has no image factory settings: it uses whichever factory
+Omni is configured with.
+
+The download token has to last through the boot retries and any reboot
+before Omni installs Talos, because each boot fetches the media again
+with the same URL. Once installed, the node boots from its disk and no
+longer needs the token. A node that reboots in maintenance mode after the
+token expired can't boot; deprovision it and let Omni create a new one.
+The default of 4h is longer than Omni's own 2h PXE default but within
+the image factory's default maximum for ephemeral tokens (8h,
+`authentication.tokens.ttl.ephemeral.max`). A TTL above the factory's
+maximum makes every iPXE launch fail with an invalid-argument error, so
+don't raise it past what your factory allows.
+
+With `--boot-mode=ipxe` the provider won't start unless at least one of
+`--ipxe-ami-amd64` and `--ipxe-ami-arm64` is set. You only need the
+flags for the arches you boot. A machine class whose arch has no iPXE
+AMI fails in lookupAMI.
+
+### Using an authenticated or self-hosted image factory
+
+This covers the Image Factory Enterprise (`factory.siderolabs.com`)
+and self-hosted factories. Configure the factory on Omni as its primary
+factory, under `registries.factories.primary` in the config file or
+with these flags:
+
+* `--primary-factory-url` and `--primary-factory-pxe-url` (by default
+  the PXE URL is the factory URL's host prefixed with `pxe.`);
+* `--primary-factory-token-file`, a file with the factory API token
+  (Omni re-reads it when it changes), or `--primary-factory-username`
+  with the password in `OMNI_PRIMARY_FACTORY_PASSWORD`.
+
+There's nothing to configure on the provider, and it never holds the
+factory credentials. Omni requests a short-lived download token for each
+instance and puts it in the media URL. The instances need network access
+to the factory's PXE host, and to the hosts its iPXE script downloads
+the kernel and initramfs from.
+
+If Omni or the factory use certificates from a private CA, Omni 1.14's
+`--trusted-roots-file` adds the CA to the schematic of each iPXE machine
+(Talos 1.12 or newer), so Talos trusts it from the first boot. That flag
+doesn't make Omni itself trust the CA: with a private-CA factory, also add
+the CA to the Omni container's trust store (for example by mounting the
+PEM as a single file into `/etc/ssl/certs/`), or Omni's schematic upload
+and download-token requests fail. iPXE doesn't get the CA either: build
+the iPXE AMI with it as described under [GovCloud](#govcloud).
+
+### Machine class
+
+Enable iPXE for a single machine class, so you can roll it out gradually:
+
+```bash
+providerdata: '{"instance_type":"t3.medium","boot_mode":"ipxe","security_group_ids":["$SG_ID"],"subnet_ids":["$SUBNET_1"]}'
+```
+
+### Trade-offs of `talos.platform=metal`
+
+The node runs as a metal machine, not an AWS one. That means:
+
+* There's no hostname, region, zone or instance metadata from IMDS, and
+  no ExternalIPs. The node uses the hostname from DHCP or Talos's default.
+* AWS NTP (`169.254.169.123`) isn't configured automatically. Add a time
+  server config patch if you need it.
+* Subnets that are IPv6-only don't work.
+* Omni shows the platform as `metal`, and the node gets the metal
+  installer.
+* The AWS cloud controller manager needs the node's providerID and a
+  hostname that matches the EC2 private DNS name. Neither is set for you,
+  so set them with config patches or don't use the AWS CCM.
+
+### IMDS tokens
+
+`--ipxe-imds-http-tokens=optional` is the default. iPXE only supports
+IMDSv2 from commit `345abfba` onward, and it isn't confirmed that the
+public AMIs include that commit. Set `required` only for AMIs you know
+were built after it, such as AMIs you built yourself. Keep in mind that
+`optional` gives less protection against SSRF, and that the download
+token in the user data can be read by anything that can reach IMDS, as
+the join config can in `ami` mode.
+
+### Instance store caveat
+
+Omni installs Talos onto the smallest eligible disk (not read-only,
+larger than 5 GB). On instance types with NVMe instance store (`m5d`,
+`c6id`, `i3`, and so on), that can be the ephemeral disk. Talos would
+then be lost on stop/start, and the instance would PXE boot again from
+the EBS root. Prefer instance types without instance store. Otherwise
+try an install disk config patch, for example
+`machine.install.diskSelector` with `type: ssd` and a size match.
+Whether Omni applies that patch to the install has not been checked.
+
+### GovCloud
+
+There are no public iPXE or Talos AMIs in GovCloud, so build and import
+your own iPXE AMI.
+
+1. Build the iPXE EC2 disk image from a current source tree, so the build
+   has IMDSv2. The generic `ipxe.usb` from the iPXE releases page won't
+   work: it doesn't embed the EC2 script that boots from user data.
+
+   ```bash
+   git clone https://github.com/ipxe/ipxe
+   cd ipxe/src
+
+   # GITVERSION is needed because only src/ is mounted, so the build can't see .git
+   docker run --rm --platform linux/amd64 -v "$PWD":/src -w /src ghcr.io/ipxe/ipxe-builder-x86_64 \
+     make -j8 GITVERSION=$(git rev-parse --short HEAD) CONFIG=cloud EMBED=config/cloud/aws.ipxe bin-x86_64-pcbios/ipxe.usb
+
+   # record the commit, then print the full path of the image to upload
+   git rev-parse --short HEAD
+   echo "$PWD/bin-x86_64-pcbios/ipxe.usb"
+   ```
+
+   This is a legacy BIOS image for x86_64. For arm64 (Graviton), build
+   `bin-arm64-efi/ipxe.usb` with `ghcr.io/ipxe/ipxe-builder-arm64`.
+
+   If your factory uses a private CA, add `TRUST=/path/to/ca.crt` to the
+   `make` command. You can't change iPXE's trusted CAs from user data.
+
+   A default build trusts only the iPXE root CA. For a public CA it
+   downloads a cross-signed certificate from `http://ca.ipxe.org/auto` at
+   boot, and it may also query the CA's OCSP responder. In a VPC without
+   internet access those requests fail, so HTTPS fails even with a
+   public CA certificate. Embed the factory's root CA with `TRUST=` (and
+   any missing intermediates with `CERT=`) whatever CA issued it, and
+   allow egress to its OCSP responder or build with `OCSP_CHECK`
+   undefined in `src/config/local/crypto.h`.
+2. Upload `ipxe.usb` to an S3 bucket in GovCloud, import it as a raw
+   snapshot, and register an AMI from it.
+
+   ```bash
+   aws s3 cp bin-x86_64-pcbios/ipxe.usb s3://$BUCKET/ipxe/ipxe.usb
+   aws ec2 import-snapshot --region us-gov-west-1 \
+     --disk-container "Format=raw,UserBucket={S3Bucket=$BUCKET,S3Key=ipxe/ipxe.usb}"
+   # wait for describe-import-snapshot-tasks to report completed, then:
+   aws ec2 register-image --region us-gov-west-1 \
+     --name "iPXE ($(date +%F)) (x86_64)" \
+     --architecture x86_64 --virtualization-type hvm --ena-support \
+     --root-device-name /dev/sda1 \
+     --block-device-mappings "DeviceName=/dev/sda1,Ebs={SnapshotId=$SNAPSHOT_ID}"
+   ```
+
+   Leave the boot mode unset (or `legacy-bios`), because the x86_64 image
+   doesn't support UEFI. `import-snapshot` needs the `vmimport` service
+   role. Instead, iPXE's `contrib/cloud/aws-import` can write the image
+   straight to an EBS snapshot without S3. It needs `mtools`; leave out
+   `--public`.
+
+   Pass the AMI ID to `--ipxe-ami-amd64` (or `--ipxe-ami-arm64`).
+3. Give the instances HTTPS egress to Omni's factory, such as the Image
+   Factory Enterprise (see [Using an authenticated or self-hosted image
+   factory](#using-an-authenticated-or-self-hosted-image-factory)). If
+   they can't reach the internet, run a self-hosted Image Factory with
+   `IF_HTTP_EXTERNALPXEURL` set and TLS 1.2 available, since iPXE needs
+   it, and configure it as Omni's primary factory. The provider uses the
+   factory through Omni and has no factory flags.
+4. If iPXE can't use HTTPS, you can configure an `http://` PXE URL on
+   Omni (`--primary-factory-pxe-url`) and reach it inside the VPC. The
+   kernel and initramfs, and any download token in the URL, then travel
+   without transport security.
 
 ## Cleanup
 
