@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"strings"
 )
 
 type CloudImage struct {
@@ -15,9 +14,7 @@ type CloudImage struct {
 }
 
 func LookupAMI(ctx context.Context, region, arch, version string) (string, error) {
-	if !strings.HasPrefix(version, "v") {
-		version = "v" + version
-	}
+	version = normalizeVersion(version)
 	url := fmt.Sprintf("https://github.com/siderolabs/talos/releases/download/%s/cloud-images.json", version)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
