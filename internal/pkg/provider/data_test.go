@@ -3,6 +3,8 @@ package provider
 import (
 	"fmt"
 	"testing"
+
+	"go.yaml.in/yaml/v4"
 )
 
 func TestGetSubnetID_Distribution(t *testing.T) {
@@ -131,5 +133,45 @@ func BenchmarkGetSubnetID(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		requestID := fmt.Sprintf("request-%d", i)
 		data.GetSubnetID(requestID)
+	}
+}
+
+func TestData_BootMode(t *testing.T) {
+	tests := []struct {
+		name         string
+		providerData string
+		want         string
+	}{
+		{"unset", `{"instance_type":"t3.medium"}`, ""},
+		{"ami", `{"instance_type":"t3.medium","boot_mode":"ami"}`, BootModeAMI},
+		{"ipxe", `{"instance_type":"t3.medium","boot_mode":"ipxe"}`, BootModeIPXE},
+		{"yaml", "instance_type: t3.medium\nboot_mode: ipxe\n", BootModeIPXE},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// Omni's provision context unmarshals provider data with go.yaml.in/yaml/v4.
+			var data Data
+			if err := yaml.Unmarshal([]byte(tt.providerData), &data); err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			}
+
+			if data.BootMode != tt.want {
+				t.Errorf("Expected boot mode %q, got %q", tt.want, data.BootMode)
+			}
+
+			if _, err := ResolveBootMode(data.BootMode, BootModeAMI); err != nil {
+				t.Errorf("Unexpected error resolving boot mode: %v", err)
+			}
+		})
+	}
+
+	var data Data
+	if err := yaml.Unmarshal([]byte(`{"instance_type":"t3.medium","boot_mode":"pxe"}`), &data); err != nil {
+		t.Fatalf("Unexpected error: %v", err)
+	}
+
+	if _, err := ResolveBootMode(data.BootMode, BootModeAMI); err == nil {
+		t.Errorf("Expected error for invalid boot_mode %q", data.BootMode)
 	}
 }
