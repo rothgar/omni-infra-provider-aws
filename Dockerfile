@@ -4,7 +4,7 @@
 # compile runs natively even when we're producing an arm64 image; then
 # cross-compile to the target via $TARGETARCH. Avoids ~15 min of QEMU
 # emulation on multi-arch builds.
-FROM --platform=$BUILDPLATFORM golang:1.23-alpine AS builder
+FROM --platform=$BUILDPLATFORM golang:1.27-alpine AS builder
 
 ARG TARGETOS
 ARG TARGETARCH
